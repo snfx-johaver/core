@@ -1,6 +1,10 @@
 # serializer version: 1
 # name: test_diagnostics[oauth]
   dict({
+    'api_budget': dict({
+      'blocked_for_seconds': None,
+      'requests_last_31_days': 0,
+    }),
     'oauth_configured': True,
     'services': dict({
       'details': dict({

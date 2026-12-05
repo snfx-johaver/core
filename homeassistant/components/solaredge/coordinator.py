@@ -46,6 +46,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util, slugify
 from homeassistant.util.unit_conversion import EnergyConverter
 
+from .budget import SolarEdgeBudget
 from .const import (
     CONF_SITE_ID,
     DETAILS_UPDATE_DELAY,
@@ -71,15 +72,22 @@ DAILY = timedelta(hours=24)
 class SolarEdgeAuth(AbstractAuth):
     """Give the library Home Assistant's OAuth access token."""
 
-    def __init__(self, hass: HomeAssistant, oauth_session: OAuth2Session) -> None:
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        oauth_session: OAuth2Session,
+        budget: SolarEdgeBudget,
+    ) -> None:
         """Initialize the auth."""
         super().__init__(aiohttp_client.async_get_clientsession(hass))
         self._oauth_session = oauth_session
+        self._budget = budget
 
     @override
     async def async_get_access_token(self) -> str:
-        """Return a valid access token."""
+        """Return a valid access token and count the request."""
         await self._oauth_session.async_ensure_token_valid()
+        self._budget.record_request()
         return str(self._oauth_session.token["access_token"])
 
 
@@ -98,16 +106,18 @@ class SolarEdgeSite:
     Several coordinators need the same response (for example the day's
     overview feeds both the overview and energy-details sensors), so each
     response is fetched once and reused while it is fresh. This also keeps
-    the monthly-limit block and meter support shared across coordinators.
+    meter support shared across coordinators.
     """
 
-    def __init__(self, client: SolarEdgeV2, site_id: str) -> None:
+    def __init__(
+        self, client: SolarEdgeV2, site_id: str, budget: SolarEdgeBudget
+    ) -> None:
         """Initialize the site."""
         self.client = client
         self.site_id = site_id
+        self.budget = budget
         self._responses: dict[str, _Response] = {}
         self._locks: dict[str, asyncio.Lock] = {}
-        self._monthly_limit_until: datetime | None = None
         self.meter_supported: bool | None = None
         # Calendar days, months and years are the site's, not Home Assistant's.
         self.timezone: tzinfo = dt_util.get_default_time_zone()
@@ -144,33 +154,21 @@ class SolarEdgeSite:
                 and now - cached.fetched < max_age
             ):
                 return cached.value, False
-            if (
-                self._monthly_limit_until is not None
-                and now < self._monthly_limit_until
-            ):
-                raise UpdateFailed(
-                    translation_domain=DOMAIN,
-                    translation_key="monthly_credit_limit",
-                    retry_after=(self._monthly_limit_until - now).total_seconds(),
-                )
             try:
+                self.budget.raise_if_blocked()
                 value = await request()
             except (AuthenticationError, PermissionDeniedError) as err:
                 raise ConfigEntryAuthFailed from err
             except RateLimitError as err:
-                if not err.monthly_exhausted:
-                    raise UpdateFailed(
-                        translation_domain=DOMAIN,
-                        translation_key="rate_limit",
-                        retry_after=err.retry_after,
-                    ) from err
-                self._monthly_limit_until = now + timedelta(
-                    seconds=seconds_until_month_reset(self.now())
-                )
+                self.budget.record_rate_limit(err, self.now())
                 raise UpdateFailed(
                     translation_domain=DOMAIN,
-                    translation_key="monthly_credit_limit",
-                    retry_after=(self._monthly_limit_until - now).total_seconds(),
+                    translation_key=(
+                        "monthly_credit_limit"
+                        if err.monthly_exhausted
+                        else "rate_limit"
+                    ),
+                    retry_after=self.budget.blocked_for() or err.retry_after,
                 ) from err
             except SolarEdgeV2Error as err:
                 raise UpdateFailed(
@@ -610,13 +608,6 @@ class SolarEdgeStorageDataService(SolarEdgeDataService):
         self.data["charge_energy"] = total_charge
         self.data["discharge_energy"] = total_discharge
         LOGGER.debug("Updated SolarEdge storage data: %s", self.data)
-
-
-def seconds_until_month_reset(now: datetime) -> float:
-    """Return the seconds until the next calendar month starts in now's zone."""
-    first = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    reset = (first + timedelta(days=32)).replace(day=1)
-    return (reset - now).total_seconds()
 
 
 def _midnight(now: datetime) -> datetime:

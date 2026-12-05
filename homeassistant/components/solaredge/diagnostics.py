@@ -5,7 +5,7 @@ from typing import Any
 from homeassistant.const import CONF_TOKEN, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 
-from .const import DATA_MODULES_COORDINATOR, DATA_SERVICES
+from .const import DATA_API_CLIENT, DATA_MODULES_COORDINATOR, DATA_SERVICES
 from .coordinator import (
     SolarEdgeDataService,
     SolarEdgeDetailsDataService,
@@ -92,6 +92,11 @@ async def async_get_config_entry_diagnostics(
             for service in runtime_data.get(DATA_SERVICES, [])
         },
     }
+    if api := runtime_data.get(DATA_API_CLIENT):
+        diagnostics["api_budget"] = {
+            "requests_last_31_days": api.budget.requests_in_window,
+            "blocked_for_seconds": api.budget.blocked_for(),
+        }
     if modules_coordinator := runtime_data.get(DATA_MODULES_COORDINATOR):
         diagnostics["modules_last_update_success"] = (
             modules_coordinator.last_update_success

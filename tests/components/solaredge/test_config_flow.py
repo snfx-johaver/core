@@ -1,7 +1,8 @@
 """Tests for the SolarEdge config flow."""
 
+from datetime import timedelta
 from http import HTTPStatus
-import logging
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from aiohttp import ClientError, ClientResponseError
@@ -9,11 +10,13 @@ from aiosolaredge.v2 import (
     AUTHORIZE_URL as OAUTH2_AUTHORIZE,
     AuthenticationError,
     PermissionDeniedError,
+    RateLimitError,
     Site,
     SolarEdgeV2 as SolarEdgeV2Client,
     SolarEdgeV2ConnectionError,
     SolarEdgeV2Error,
 )
+from freezegun.api import FrozenDateTimeFactory
 import multidict
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
@@ -25,6 +28,7 @@ from homeassistant.components.recorder import Recorder
 from homeassistant.components.solaredge.application_credentials import (
     async_get_description_placeholders,
 )
+from homeassistant.components.solaredge.budget import async_get_budget
 from homeassistant.components.solaredge.const import (
     CONF_SECTION_WEB_AUTH,
     CONF_SITE_ID,
@@ -40,9 +44,23 @@ from homeassistant.config_entries import (
 from homeassistant.const import CONF_API_KEY, CONF_PASSWORD, CONF_TOKEN, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from homeassistant.helpers import config_entry_oauth2_flow
+from homeassistant.helpers import config_entry_oauth2_flow, oauth2
+from homeassistant.util import dt as dt_util
 
 from .conftest import SITE_ID, TOKEN
+
+
+async def _callback(
+    hass_client_no_auth: ClientSessionGenerator, authorize_url: str, **params: str
+) -> int:
+    """Send SolarEdge's redirect, which echoes external_id but not state."""
+    client = await hass_client_no_auth()
+    external_id = URL(authorize_url).query["external_id"]
+    response = await client.get(
+        OAUTH2_CALLBACK_PATH,
+        params={"site_id": SITE_ID, "external_id": external_id, **params},
+    )
+    return response.status
 
 
 async def _complete_oauth(
@@ -53,29 +71,25 @@ async def _complete_oauth(
     authorize_url: str,
 ) -> ConfigFlowResult:
     """Complete the external OAuth callback."""
-    client = await hass_client_no_auth()
-    response = await client.get(URL(authorize_url).path_qs, allow_redirects=False)
-    assert response.status == 302
-    assert response.headers["Location"].startswith(f"{OAUTH2_AUTHORIZE}?")
-    assert "scope=SITE_DATA+DEVICE_DATA" in response.headers["Location"]
-    assert "access_duration=24" in response.headers["Location"]
-    assert "code_challenge=" in response.headers["Location"]
-    assert "code_challenge_method=S256" in response.headers["Location"]
-    cookie = response.cookies[f"solaredge_oauth_{flow_id}"]
+    query = URL(authorize_url).query
+    assert authorize_url.startswith(f"{OAUTH2_AUTHORIZE}?")
+    assert query["scope"] == "SITE_DATA DEVICE_DATA"
+    assert query["access_duration"] == "24"
+    assert query["code_challenge_method"] == "S256"
+    assert query["external_id"] == query["state"]
+    assert await _callback(hass_client_no_auth, authorize_url, code="code") == 200
     with patch(
         "homeassistant.components.solaredge.application_credentials.async_request_token",
         return_value={**TOKEN, "token_type": "Bearer"},
     ) as request_token:
-        response = await client.get(
-            f"{OAUTH2_CALLBACK_PATH}?code=code&site_id={SITE_ID}",
-            headers={"Cookie": f"{cookie.key}={cookie.value}"},
-        )
-    assert response.status == 200
+        result = await hass.config_entries.flow.async_configure(flow_id)
     sent = request_token.call_args.args[1]
     assert sent["grant_type"] == "authorization_code"
     assert sent["code"] == "code"
-    assert sent["code_verifier"]
-    return await hass.config_entries.flow.async_configure(flow_id)
+    assert sent["redirect_uri"] == query["redirect_uri"]
+    challenge = oauth2.compute_code_challenge(sent["code_verifier"])
+    assert challenge == query["code_challenge"]
+    return result
 
 
 @pytest.fixture
@@ -103,8 +117,31 @@ async def test_redirect_uri_normalizes_trailing_slash(
     )
 
     assert result["type"] is FlowResultType.EXTERNAL_STEP
-    assert result["url"].startswith(
-        "https://example.com/api/solaredge/oauth/authorize?"
+    assert URL(result["url"]).query["redirect_uri"] == (
+        "https://example.com/api/solaredge/oauth/callback"
+    )
+
+
+async def test_redirect_uri_uses_external_url(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    setup_credentials: None,
+) -> None:
+    """Test the configured external URL is preferred for the redirect URI."""
+    hass.config.external_url = "https://ha.example.org/"
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_SITE_ID: SITE_ID}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"implementation": DOMAIN}
+    )
+
+    assert result["type"] is FlowResultType.EXTERNAL_STEP
+    assert URL(result["url"]).query["redirect_uri"] == (
+        "https://ha.example.org/api/solaredge/oauth/callback"
     )
 
 
@@ -141,9 +178,6 @@ async def test_full_flow(
         result["flow_id"], {CONF_SITE_ID: SITE_ID}
     )
     assert result["type"] is FlowResultType.EXTERNAL_STEP
-    assert result["url"].startswith(
-        "https://example.com/api/solaredge/oauth/authorize?flow_id="
-    )
 
     result = await _complete_oauth(
         hass,
@@ -392,45 +426,43 @@ async def test_oauth_site_validation_errors(
     assert result["reason"] == reason
 
 
+@pytest.mark.parametrize(
+    "params",
+    [
+        pytest.param({"code": "code", "external_id": "forged"}, id="unsigned"),
+        pytest.param({"code": "code", "state": "other"}, id="state-mismatch"),
+        pytest.param({"code": "code", "error": "access_denied"}, id="code-and-error"),
+        pytest.param({}, id="no-code-or-error"),
+    ],
+)
 @pytest.mark.usefixtures("current_request_with_host")
-async def test_callback_requires_authorizing_browser(
+async def test_invalid_callback_is_rejected(
     recorder_mock: Recorder,
     hass: HomeAssistant,
     hass_client_no_auth: ClientSessionGenerator,
     setup_credentials: None,
+    params: dict[str, str],
 ) -> None:
-    """Test a callback cannot consume a flow started in another browser."""
+    """Test a callback without this flow's signed external_id is rejected."""
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_USER}
     )
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {CONF_SITE_ID: SITE_ID}
     )
-    authorizing_client = await hass_client_no_auth()
-    response = await authorizing_client.get(
-        URL(result["url"]).path_qs, allow_redirects=False
-    )
-    assert response.status == 302
 
-    other_client = await hass_client_no_auth()
-    response = await other_client.get(
-        f"{OAUTH2_CALLBACK_PATH}?code=code&site_id={SITE_ID}"
-    )
-    assert response.status == 400
-    assert hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+    assert await _callback(hass_client_no_auth, result["url"], **params) == 400
+    assert hass.config_entries.flow.async_get(result["flow_id"])["step_id"] == "auth"
 
 
 @pytest.mark.usefixtures("current_request_with_host")
-async def test_invalid_code_does_not_consume_pending_flow(
+async def test_callback_without_external_id_is_rejected(
     recorder_mock: Recorder,
     hass: HomeAssistant,
     hass_client_no_auth: ClientSessionGenerator,
-    aioclient_mock: AiohttpClientMocker,
     setup_credentials: None,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Test a rejected code can be retried without restarting the flow."""
-    caplog.set_level(logging.DEBUG, logger="homeassistant.components.solaredge")
+    """Test a callback that names no flow is rejected."""
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_USER}
     )
@@ -438,9 +470,68 @@ async def test_invalid_code_does_not_consume_pending_flow(
         result["flow_id"], {CONF_SITE_ID: SITE_ID}
     )
     client = await hass_client_no_auth()
-    response = await client.get(URL(result["url"]).path_qs, allow_redirects=False)
-    assert response.status == 302
-    cookie = response.cookies[f"solaredge_oauth_{result['flow_id']}"]
+    response = await client.get(
+        OAUTH2_CALLBACK_PATH, params={"code": "code", "site_id": SITE_ID}
+    )
+    assert response.status == 400
+    assert hass.config_entries.flow.async_get(result["flow_id"])["step_id"] == "auth"
+
+
+@pytest.mark.usefixtures("current_request_with_host")
+async def test_expired_callback_is_rejected(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    hass_client_no_auth: ClientSessionGenerator,
+    freezer: FrozenDateTimeFactory,
+    setup_credentials: None,
+) -> None:
+    """Test the signed external_id expires."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_SITE_ID: SITE_ID}
+    )
+    freezer.tick(timedelta(minutes=11))
+
+    assert await _callback(hass_client_no_auth, result["url"], code="code") == 400
+
+
+@pytest.mark.usefixtures("current_request_with_host")
+async def test_callback_for_finished_flow_is_rejected(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    hass_client_no_auth: ClientSessionGenerator,
+    setup_credentials: None,
+) -> None:
+    """Test a replayed callback cannot resume a flow that has gone."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_SITE_ID: SITE_ID}
+    )
+    hass.config_entries.flow.async_abort(result["flow_id"])
+
+    assert await _callback(hass_client_no_auth, result["url"], code="code") == 400
+
+
+@pytest.mark.usefixtures("current_request_with_host")
+async def test_rejected_code_aborts_flow(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    hass_client_no_auth: ClientSessionGenerator,
+    setup_credentials: None,
+) -> None:
+    """Test a code SolarEdge rejects aborts the flow."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_SITE_ID: SITE_ID}
+    )
+    assert await _callback(hass_client_no_auth, result["url"], code="invalid") == 200
+
     with patch(
         "homeassistant.components.solaredge.application_credentials.async_request_token",
         side_effect=AuthenticationError(
@@ -449,12 +540,10 @@ async def test_invalid_code_does_not_consume_pending_flow(
             request_info=Mock(real_url=URL("https://example.invalid")),
         ),
     ):
-        response = await client.get(
-            f"{OAUTH2_CALLBACK_PATH}?code=invalid&site_id={SITE_ID}",
-            headers={"Cookie": f"{cookie.key}={cookie.value}"},
-        )
-    assert response.status == 400
-    assert hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+        result = await hass.config_entries.flow.async_configure(result["flow_id"])
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "oauth_unauthorized"
 
 
 @pytest.mark.usefixtures("current_request_with_host")
@@ -464,26 +553,102 @@ async def test_authorization_rejection_aborts_flow(
     hass_client_no_auth: ClientSessionGenerator,
     setup_credentials: None,
 ) -> None:
-    """Test a browser-validated provider rejection aborts the flow."""
+    """Test a provider rejection aborts the flow."""
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_USER}
     )
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {CONF_SITE_ID: SITE_ID}
     )
-    client = await hass_client_no_auth()
-    response = await client.get(URL(result["url"]).path_qs, allow_redirects=False)
-    cookie = response.cookies[f"solaredge_oauth_{result['flow_id']}"]
-
-    response = await client.get(
-        f"{OAUTH2_CALLBACK_PATH}?error=access_denied&site_id={SITE_ID}",
-        headers={"Cookie": f"{cookie.key}={cookie.value}"},
+    assert (
+        await _callback(hass_client_no_auth, result["url"], error="access_denied")
+        == 200
     )
-    assert response.status == 200
 
     result = await hass.config_entries.flow.async_configure(result["flow_id"])
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "user_rejected_authorize"
+
+
+async def test_no_url_available(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    setup_credentials: None,
+) -> None:
+    """Test setup explains that SolarEdge needs a reachable redirect URL."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_SITE_ID: SITE_ID}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"implementation": DOMAIN}
+    )
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "no_url_available"
+
+
+@pytest.mark.usefixtures("current_request_with_host")
+async def test_token_request_refused_while_rate_limited(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    hass_client_no_auth: ClientSessionGenerator,
+    setup_credentials: None,
+) -> None:
+    """Test no token request is sent while SolarEdge's limit has not reset."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_SITE_ID: SITE_ID}
+    )
+    assert await _callback(hass_client_no_auth, result["url"], code="code") == 200
+    budget = await async_get_budget(hass, DOMAIN)
+    budget.record_rate_limit(RateLimitError(3600, False), dt_util.now())
+
+    with patch(
+        "homeassistant.components.solaredge.application_credentials.async_request_token",
+    ) as request_token:
+        result = await hass.config_entries.flow.async_configure(result["flow_id"])
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "oauth_failed"
+    request_token.assert_not_called()
+
+
+@pytest.mark.usefixtures("current_request_with_host")
+async def test_site_request_refused_while_rate_limited(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    hass_client_no_auth: ClientSessionGenerator,
+    aioclient_mock: AiohttpClientMocker,
+    setup_credentials: None,
+) -> None:
+    """Test the site check is not sent once SolarEdge has rate limited."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_SITE_ID: SITE_ID}
+    )
+    assert await _callback(hass_client_no_auth, result["url"], code="code") == 200
+    budget = await async_get_budget(hass, DOMAIN)
+
+    async def token(*args: Any) -> dict[str, Any]:
+        budget.record_rate_limit(RateLimitError(3600, False), dt_util.now())
+        return {**TOKEN, "token_type": "Bearer"}
+
+    with patch(
+        "homeassistant.components.solaredge.application_credentials.async_request_token",
+        side_effect=token,
+    ):
+        result = await hass.config_entries.flow.async_configure(result["flow_id"])
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "cannot_connect"
+    assert aioclient_mock.call_count == 0
 
 
 @pytest.mark.usefixtures("current_request_with_host")
