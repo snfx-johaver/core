@@ -1,5 +1,7 @@
 """Tests for the SolarEdge integration."""
 
+import time
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 from aiohttp import ClientError
@@ -23,6 +25,8 @@ from homeassistant.setup import async_setup_component
 
 from . import setup_integration
 from .conftest import PASSWORD, SITE_ID, TOKEN, USERNAME
+
+BUDGET_STORAGE_KEY = f"{DOMAIN}.budget.{DOMAIN}"
 
 
 @patch(
@@ -277,9 +281,73 @@ async def test_setup_monthly_limit_waits_for_reset(
     """Without Retry-After, setup retries when the monthly allowance resets."""
     solaredge_client.site.side_effect = RateLimitError(None, True)
     with patch(
-        "homeassistant.components.solaredge.seconds_until_month_reset",
+        "homeassistant.components.solaredge.budget.seconds_until_month_reset",
         return_value=86400.0,
     ) as reset:
         await setup_integration(hass, mock_config_entry)
     assert mock_config_entry.state is ConfigEntryState.SETUP_RETRY
     reset.assert_called_once()
+
+
+async def test_rate_limit_survives_restart(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    mock_config_entry: MockConfigEntry,
+    solaredge_client: Mock,
+) -> None:
+    """Test a stored SolarEdge limit stops requests after a restart."""
+    hass_storage[BUDGET_STORAGE_KEY] = {
+        "version": 1,
+        "key": BUDGET_STORAGE_KEY,
+        "data": {
+            "requests": [time.time() - 60],
+            "blocked_until": time.time() + 3600,
+            "monthly": True,
+        },
+    }
+
+    await setup_integration(hass, mock_config_entry)
+
+    assert mock_config_entry.state is ConfigEntryState.SETUP_RETRY
+    solaredge_client.site.assert_not_awaited()
+
+
+async def test_rate_limit_is_stored(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    mock_config_entry: MockConfigEntry,
+    solaredge_client: Mock,
+) -> None:
+    """Test a SolarEdge limit is stored and holds back the next setup attempt."""
+    solaredge_client.site.side_effect = RateLimitError(3600, False)
+
+    await setup_integration(hass, mock_config_entry)
+    await hass.async_block_till_done()
+
+    assert mock_config_entry.state is ConfigEntryState.SETUP_RETRY
+    stored = hass_storage[BUDGET_STORAGE_KEY]["data"]
+    assert stored["blocked_until"] == pytest.approx(time.time() + 3600, abs=5)
+    assert not stored["monthly"]
+
+    await hass.config_entries.async_reload(mock_config_entry.entry_id)
+
+    assert mock_config_entry.state is ConfigEntryState.SETUP_RETRY
+    solaredge_client.site.assert_awaited_once()
+
+
+async def test_rate_limit_without_delay_is_not_stored(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    solaredge_client: Mock,
+) -> None:
+    """Test a short-term limit without Retry-After does not hold back retries."""
+    solaredge_client.site.side_effect = RateLimitError(None, False)
+
+    await setup_integration(hass, mock_config_entry)
+    await hass.config_entries.async_reload(mock_config_entry.entry_id)
+
+    assert mock_config_entry.state is ConfigEntryState.SETUP_RETRY
+    assert solaredge_client.site.await_count == 2

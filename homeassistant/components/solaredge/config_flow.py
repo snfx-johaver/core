@@ -27,7 +27,7 @@ from homeassistant.data_entry_flow import section
 from homeassistant.helpers import config_entry_oauth2_flow
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .application_credentials import async_register_pending_oauth_flow
+from .budget import SolarEdgeBudget, async_get_budget
 from .const import CONF_SECTION_WEB_AUTH, CONF_SITE_ID, DEFAULT_NAME, DOMAIN, LOGGER
 
 
@@ -96,7 +96,6 @@ class SolarEdgeConfigFlow(
                 self._pending_data = {CONF_SITE_ID: site_id}
 
             if not errors:
-                async_register_pending_oauth_flow(self.hass, site_id, self.flow_id)
                 return await self.async_step_pick_implementation()
 
         schema = probatio.Schema(
@@ -145,11 +144,6 @@ class SolarEdgeConfigFlow(
                     "site_id": self._get_reauth_entry().data[CONF_SITE_ID]
                 },
             )
-        async_register_pending_oauth_flow(
-            self.hass,
-            self._get_reauth_entry().data[CONF_SITE_ID],
-            self.flow_id,
-        )
         return await self.async_step_pick_implementation()
 
     async def async_step_reconfigure(
@@ -221,7 +215,9 @@ class SolarEdgeConfigFlow(
 
         client = SolarEdgeV2(
             _TokenAuth(
-                async_get_clientsession(self.hass), data[CONF_TOKEN][CONF_ACCESS_TOKEN]
+                async_get_clientsession(self.hass),
+                data[CONF_TOKEN][CONF_ACCESS_TOKEN],
+                await async_get_budget(self.hass, data["auth_implementation"]),
             )
         )
         try:
@@ -257,12 +253,17 @@ class SolarEdgeConfigFlow(
 class _TokenAuth(AbstractAuth):
     """Give the library the access token the OAuth flow just received."""
 
-    def __init__(self, session: ClientSession, access_token: str) -> None:
+    def __init__(
+        self, session: ClientSession, access_token: str, budget: SolarEdgeBudget
+    ) -> None:
         """Initialize the auth."""
         super().__init__(session)
         self._access_token = access_token
+        self._budget = budget
 
     @override
     async def async_get_access_token(self) -> str:
-        """Return the access token."""
+        """Return the access token for a request the budget allows."""
+        self._budget.raise_if_blocked()
+        self._budget.record_request()
         return self._access_token

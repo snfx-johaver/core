@@ -19,13 +19,9 @@ from homeassistant.exceptions import (
 from homeassistant.helpers import config_entry_oauth2_flow, device_registry as dr
 from homeassistant.util import dt as dt_util
 
+from .budget import async_get_budget
 from .const import CONF_SITE_ID, DATA_API_CLIENT, DATA_MODULES_COORDINATOR, DOMAIN
-from .coordinator import (
-    SolarEdgeAuth,
-    SolarEdgeModulesCoordinator,
-    SolarEdgeSite,
-    seconds_until_month_reset,
-)
+from .coordinator import SolarEdgeAuth, SolarEdgeModulesCoordinator, SolarEdgeSite
 from .types import SolarEdgeConfigEntry, SolarEdgeData
 
 PLATFORMS = [Platform.SENSOR]
@@ -46,23 +42,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: SolarEdgeConfigEntry) ->
             hass, entry, implementation
         )
 
-        client = SolarEdgeV2(SolarEdgeAuth(hass, oauth_session))
+        budget = await async_get_budget(hass, implementation.domain)
+        client = SolarEdgeV2(SolarEdgeAuth(hass, oauth_session, budget))
         try:
+            budget.raise_if_blocked()
             site = await client.site(site_id)
         except (AuthenticationError, PermissionDeniedError) as ex:
             raise ConfigEntryAuthFailed from ex
         except RateLimitError as ex:
+            budget.record_rate_limit(ex, dt_util.now())
             raise ConfigEntryNotReady(
                 translation_domain=DOMAIN,
                 translation_key=(
                     "monthly_credit_limit" if ex.monthly_exhausted else "rate_limit"
                 ),
-                # SolarEdge may not say when the monthly allowance resets.
-                retry_after=(
-                    seconds_until_month_reset(dt_util.now())
-                    if ex.monthly_exhausted and ex.retry_after is None
-                    else ex.retry_after
-                ),
+                retry_after=budget.blocked_for() or ex.retry_after,
             ) from ex
         except (SolarEdgeV2Error, ValueError) as ex:
             raise ConfigEntryNotReady(
@@ -76,7 +70,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: SolarEdgeConfigEntry) ->
                 translation_key="site_not_active",
             )
 
-        api = SolarEdgeSite(client, site_id)
+        api = SolarEdgeSite(client, site_id, budget)
         api.remember("site", site)
         entry.runtime_data[DATA_API_CLIENT] = api
 

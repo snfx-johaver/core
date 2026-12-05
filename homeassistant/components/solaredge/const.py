@@ -12,7 +12,6 @@ DATA_API_CLIENT: Final = "api_client"
 DATA_MODULES_COORDINATOR: Final = "modules_coordinator"
 DATA_SERVICES: Final = "data_services"
 
-OAUTH2_AUTHORIZE_PATH = "/api/solaredge/oauth/authorize"
 OAUTH2_CALLBACK_PATH = "/api/solaredge/oauth/callback"
 
 CONF_SITE_ID = "site_id"
