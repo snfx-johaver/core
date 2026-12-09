@@ -242,7 +242,7 @@ def mock_solaredge_client_fixture() -> Generator[Mock]:
         patch(
             "homeassistant.components.solaredge.config_entry_oauth2_flow."
             "async_get_config_entry_implementation",
-            new=AsyncMock(return_value=Mock()),
+            new=AsyncMock(return_value=Mock(domain=DOMAIN)),
         ),
         patch(
             "homeassistant.components.solaredge.config_entry_oauth2_flow.OAuth2Session"

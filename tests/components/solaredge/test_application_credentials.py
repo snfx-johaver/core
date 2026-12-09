@@ -6,11 +6,13 @@ from unittest.mock import Mock, patch
 from aiosolaredge.v2 import (
     AuthenticationError,
     InvalidResponseError,
+    RateLimitError,
     SolarEdgeV2ConnectionError,
 )
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
 
+from homeassistant.components.solaredge.budget import async_get_budget
 from homeassistant.components.solaredge.const import CONF_SITE_ID, DOMAIN
 from homeassistant.const import CONF_TOKEN
 from homeassistant.core import HomeAssistant
@@ -118,3 +120,43 @@ async def test_token_request_errors_are_mapped(
         await implementation.async_refresh_token(
             {"refresh_token": "refresh-token", "expires_in": 7200}
         )
+
+
+async def test_token_rate_limit_pauses_token_requests(
+    hass: HomeAssistant,
+    setup_credentials: None,
+) -> None:
+    """Test a rate-limited refresh is not retried before SolarEdge allows it."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=SITE_ID,
+        data={CONF_SITE_ID: SITE_ID, "auth_implementation": DOMAIN},
+        version=2,
+    )
+    entry.add_to_hass(hass)
+    implementation = (
+        await config_entry_oauth2_flow.async_get_config_entry_implementation(
+            hass, entry
+        )
+    )
+    token = {"refresh_token": "refresh-token", "expires_in": 7200}
+
+    with (
+        patch(
+            "homeassistant.components.solaredge.application_credentials.async_request_token",
+            side_effect=RateLimitError(3600, False, request_info=Mock()),
+        ) as request_token,
+        pytest.raises(OAuth2TokenRequestTransientError),
+    ):
+        await implementation.async_refresh_token(token)
+    request_token.assert_awaited_once()
+
+    with (
+        patch(
+            "homeassistant.components.solaredge.application_credentials.async_request_token",
+        ) as request_token,
+        pytest.raises(OAuth2TokenRequestConnectionError),
+    ):
+        await implementation.async_refresh_token(token)
+    request_token.assert_not_called()
+    assert (await async_get_budget(hass, DOMAIN)).requests_in_window == 1

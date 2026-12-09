@@ -31,6 +31,10 @@ from homeassistant.components.recorder.statistics import (
     async_list_statistic_ids,
     statistics_during_period,
 )
+from homeassistant.components.solaredge.budget import (
+    SolarEdgeBudget,
+    seconds_until_month_reset,
+)
 from homeassistant.components.solaredge.const import (
     CONF_SITE_ID,
     DATA_MODULES_COORDINATOR,
@@ -43,7 +47,6 @@ from homeassistant.components.solaredge.coordinator import (
     SolarEdgeModulesCoordinator,
     SolarEdgeOverviewDataService,
     SolarEdgeSite,
-    seconds_until_month_reset,
 )
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
 from homeassistant.const import (
@@ -990,10 +993,12 @@ async def test_auth_uses_the_oauth_session(hass: HomeAssistant) -> None:
     oauth_session = Mock(token={"access_token": "fresh-token"})
     oauth_session.async_ensure_token_valid = AsyncMock()
 
-    auth = SolarEdgeAuth(hass, oauth_session)
+    budget = SolarEdgeBudget(hass, DOMAIN)
+    auth = SolarEdgeAuth(hass, oauth_session, budget)
 
     assert await auth.async_get_access_token() == "fresh-token"
     oauth_session.async_ensure_token_valid.assert_awaited_once()
+    assert budget.requests_in_window == 1
 
 
 def test_lifetime_estimate_between_refreshes(
@@ -1001,7 +1006,7 @@ def test_lifetime_estimate_between_refreshes(
 ) -> None:
     """Test lifetime energy advances with today's production between refreshes."""
     service = SolarEdgeOverviewDataService(
-        hass, mock_config_entry, SolarEdgeSite(Mock(), SITE_ID)
+        hass, mock_config_entry, SolarEdgeSite(Mock(), SITE_ID, Mock())
     )
     today = date(2026, 10, 21)
     tomorrow = date(2026, 10, 22)
