@@ -657,6 +657,64 @@ async def test_site_request_refused_while_rate_limited(
     assert aioclient_mock.call_count == 0
 
 
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        pytest.param(RateLimitError(3600, False), "rate_limit", id="rate-limit"),
+        pytest.param(
+            RateLimitError(None, True),
+            "monthly_credit_limit",
+            id="monthly-credit-limit",
+        ),
+    ],
+)
+@pytest.mark.usefixtures("current_request_with_host")
+async def test_site_validation_rate_limit_blocks_later_flows(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    hass_client_no_auth: ClientSessionGenerator,
+    aioclient_mock: AiohttpClientMocker,
+    setup_credentials: None,
+    solaredge_client: AsyncMock,
+    error: RateLimitError,
+    reason: str,
+) -> None:
+    """Test a limit hit while validating the site holds back the next flow."""
+    solaredge_client.site.side_effect = error
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_SITE_ID: SITE_ID}
+    )
+    result = await _complete_oauth(
+        hass,
+        hass_client_no_auth,
+        aioclient_mock,
+        result["flow_id"],
+        result["url"],
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == reason
+    assert (await async_get_budget(hass, DOMAIN)).blocked_for() is not None
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_SITE_ID: SITE_ID}
+    )
+    assert await _callback(hass_client_no_auth, result["url"], code="code") == 200
+    with patch(
+        "homeassistant.components.solaredge.application_credentials.async_request_token",
+    ) as request_token:
+        result = await hass.config_entries.flow.async_configure(result["flow_id"])
+
+    assert result["type"] is FlowResultType.ABORT
+    request_token.assert_not_called()
+    solaredge_client.site.assert_awaited_once()
+
+
 @pytest.mark.usefixtures("current_request_with_host")
 async def test_reauth_migrates_api_key_entry(
     recorder_mock: Recorder,

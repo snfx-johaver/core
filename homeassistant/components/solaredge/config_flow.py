@@ -27,6 +27,7 @@ from homeassistant.const import (
 from homeassistant.data_entry_flow import section
 from homeassistant.helpers import config_entry_oauth2_flow
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.util import dt as dt_util
 
 from .budget import SolarEdgeBudget, async_get_budget
 from .const import CONF_SECTION_WEB_AUTH, CONF_SITE_ID, DEFAULT_NAME, DOMAIN, LOGGER
@@ -214,11 +215,12 @@ class SolarEdgeConfigFlow(
         else:
             site_id = self._pending_data[CONF_SITE_ID]
 
+        budget = await async_get_budget(self.hass, data["auth_implementation"])
         client = SolarEdgeV2(
             _TokenAuth(
                 async_get_clientsession(self.hass),
                 data[CONF_TOKEN][CONF_ACCESS_TOKEN],
-                await async_get_budget(self.hass, data["auth_implementation"]),
+                budget,
             )
         )
         try:
@@ -226,6 +228,7 @@ class SolarEdgeConfigFlow(
         except AuthenticationError, PermissionDeniedError:
             return self.async_abort(reason="oauth_unauthorized")
         except RateLimitError as err:
+            budget.record_rate_limit(err, dt_util.now())
             return self.async_abort(
                 reason=(
                     "monthly_credit_limit" if err.monthly_exhausted else "rate_limit"
