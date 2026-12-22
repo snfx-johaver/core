@@ -1,8 +1,6 @@
 """Application credentials for SolarEdge."""
 
-from dataclasses import dataclass
 from http import HTTPStatus
-import secrets
 import time
 from typing import Any, override
 
@@ -11,10 +9,10 @@ from aiosolaredge.v2 import (
     AUTHORIZE_URL,
     SCOPE,
     TOKEN_URL,
+    RateLimitError,
     SolarEdgeV2Error,
     async_request_token,
 )
-from yarl import URL
 
 from homeassistant.components.application_credentials import (
     AuthImplementation,
@@ -23,32 +21,20 @@ from homeassistant.components.application_credentials import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import UnknownFlow
-from homeassistant.exceptions import (
-    OAuth2TokenRequestConnectionError,
-    OAuth2TokenRequestError,
-)
+from homeassistant.exceptions import OAuth2TokenRequestConnectionError
 from homeassistant.helpers import config_entry_oauth2_flow, http, oauth2
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.config_entry_oauth2_flow import _decode_jwt, _encode_jwt
+from homeassistant.helpers.network import NoURLAvailableError
+from homeassistant.util import dt as dt_util
 from homeassistant.util.hass_dict import HassKey
 
-from .const import DOMAIN, OAUTH2_AUTHORIZE_PATH, OAUTH2_CALLBACK_PATH
+from .budget import async_get_budget
+from .const import DOMAIN, OAUTH2_CALLBACK_PATH
 
+# SolarEdge Connect drops state but echoes external_id with code and site_id.
+STATE_LIFETIME = 600
 
-@dataclass
-class PendingOAuthFlow:
-    """Pending SolarEdge OAuth flow."""
-
-    flow_id: str
-    browser_nonce: str
-    created_at: float
-    redirect_uri: str | None = None
-    authorize_url: str | None = None
-    implementation: SolarEdgeOAuth2Implementation | None = None
-
-
-DATA_PENDING_OAUTH_FLOWS: HassKey[dict[str, PendingOAuthFlow]] = HassKey(
-    f"{DOMAIN}_pending_oauth_flows"
-)
 DATA_CALLBACK_REGISTERED: HassKey[bool] = HassKey(f"{DOMAIN}_oauth_callback_registered")
 
 
@@ -60,73 +46,11 @@ def _redirect_uri(hass: HomeAssistant) -> str:
         ha_host := req.headers.get(config_entry_oauth2_flow.HEADER_FRONTEND_BASE)
     ):
         return f"{ha_host.rstrip('/')}{OAUTH2_CALLBACK_PATH}"
-    raise RuntimeError("No external Home Assistant URL available")
-
-
-def async_register_pending_oauth_flow(
-    hass: HomeAssistant, site_id: str, flow_id: str
-) -> None:
-    """Register a pending flow by the site ID returned in the callback."""
-    pending_flows = hass.data.setdefault(DATA_PENDING_OAUTH_FLOWS, {})
-    now = time.monotonic()
-    for pending_site_id, pending_flow in list(pending_flows.items()):
-        if now - pending_flow.created_at >= 600:
-            pending_flows.pop(pending_site_id)
-    pending_flows[site_id] = PendingOAuthFlow(flow_id, secrets.token_urlsafe(32), now)
-
-
-def _cookie_name(flow_id: str) -> str:
-    """Return the browser-binding cookie name for a flow."""
-    return f"solaredge_oauth_{flow_id}"
-
-
-class SolarEdgeOAuth2AuthorizeView(http.HomeAssistantView):
-    """Bind the browser before redirecting it to SolarEdge."""
-
-    requires_auth = False
-    url = OAUTH2_AUTHORIZE_PATH
-    name = "api:solaredge:oauth:authorize"
-
-    async def get(self, request: web.Request) -> web.Response:
-        """Set a browser-binding cookie and redirect to SolarEdge."""
-        flow_id = request.query.get("flow_id")
-        pending_flow = next(
-            (
-                pending
-                for pending in request.app[http.KEY_HASS]
-                .data.get(DATA_PENDING_OAUTH_FLOWS, {})
-                .values()
-                if pending.flow_id == flow_id
-            ),
-            None,
-        )
-        if pending_flow is None or pending_flow.authorize_url is None:
-            return web.Response(
-                text="No matching SolarEdge authorization flow",
-                status=HTTPStatus.BAD_REQUEST,
-            )
-        if time.monotonic() - pending_flow.created_at >= 600:
-            return web.Response(
-                text="SolarEdge authorization flow expired",
-                status=HTTPStatus.BAD_REQUEST,
-            )
-
-        response = web.HTTPFound(pending_flow.authorize_url)
-        response.set_cookie(
-            _cookie_name(pending_flow.flow_id),
-            pending_flow.browser_nonce,
-            httponly=True,
-            max_age=600,
-            path=OAUTH2_CALLBACK_PATH,
-            samesite="Lax",
-            secure=pending_flow.redirect_uri is not None
-            and pending_flow.redirect_uri.startswith("https://"),
-        )
-        return response
+    raise NoURLAvailableError
 
 
 class SolarEdgeOAuth2CallbackView(http.HomeAssistantView):
-    """Handle SolarEdge's OAuth callback, which does not return state."""
+    """Resume the flow named by the signed external_id SolarEdge echoes."""
 
     requires_auth = False
     url = OAUTH2_CALLBACK_PATH
@@ -134,94 +58,47 @@ class SolarEdgeOAuth2CallbackView(http.HomeAssistantView):
 
     async def get(self, request: web.Request) -> web.Response:
         """Receive an authorization code."""
+        query = request.query
+        encoded = query.get("external_id") or query.get("state")
         if (
-            "code" not in request.query and "error" not in request.query
-        ) or "site_id" not in request.query:
+            not encoded
+            or ("code" in query) == ("error" in query)
+            or query.get("state", encoded) != encoded
+        ):
             return web.Response(
-                text="Missing code, error, or site_id parameter",
+                text="Invalid SolarEdge authorization callback",
                 status=HTTPStatus.BAD_REQUEST,
             )
 
         hass = request.app[http.KEY_HASS]
-        site_id = request.query["site_id"]
-        pending_flows = hass.data.get(DATA_PENDING_OAUTH_FLOWS, {})
-        if (pending_flow := pending_flows.get(site_id)) is None:
+        if (state := _decode_jwt(hass, encoded)) is None:
             return web.Response(
-                text="No matching SolarEdge authorization flow",
-                status=HTTPStatus.BAD_REQUEST,
-            )
-        if time.monotonic() - pending_flow.created_at >= 600:
-            pending_flows.pop(site_id)
-            return web.Response(
-                text="SolarEdge authorization flow expired",
-                status=HTTPStatus.BAD_REQUEST,
-            )
-        if (
-            pending_flow.redirect_uri is None
-            or pending_flow.implementation is None
-            or not secrets.compare_digest(
-                request.cookies.get(_cookie_name(pending_flow.flow_id), ""),
-                pending_flow.browser_nonce,
-            )
-        ):
-            return web.Response(
-                text="Invalid SolarEdge authorization flow",
+                text="Invalid or expired SolarEdge authorization",
                 status=HTTPStatus.BAD_REQUEST,
             )
 
-        if "error" in request.query:
-            await hass.config_entries.flow.async_configure(
-                flow_id=pending_flow.flow_id,
-                user_input={"error": request.query["error"]},
-            )
-            pending_flows.pop(site_id, None)
-            response = web.Response(
-                headers={"content-type": "text/html"},
-                text="<script>window.close()</script>",
-            )
-            response.del_cookie(
-                _cookie_name(pending_flow.flow_id), path=OAUTH2_CALLBACK_PATH
-            )
-            return response
-
+        user_input: dict[str, Any] = {"state": state}
+        if "code" in query:
+            user_input["code"] = query["code"]
+        else:
+            user_input["error"] = query["error"]
         try:
-            token = await pending_flow.implementation.async_exchange_code(
-                pending_flow.flow_id,
-                request.query["code"],
-                pending_flow.redirect_uri,
-            )
             await hass.config_entries.flow.async_configure(
-                flow_id=pending_flow.flow_id,
-                user_input={"token": token},
-            )
-        except (
-            OAuth2TokenRequestConnectionError,
-            OAuth2TokenRequestError,
-        ):
-            return web.Response(
-                text="SolarEdge authorization code was rejected",
-                status=HTTPStatus.BAD_REQUEST,
+                flow_id=state["flow_id"], user_input=user_input
             )
         except UnknownFlow:
-            pending_flows.pop(site_id, None)
             return web.Response(
                 text="SolarEdge authorization flow expired",
                 status=HTTPStatus.BAD_REQUEST,
             )
-
-        pending_flows.pop(site_id, None)
-        response = web.Response(
+        return web.Response(
             headers={"content-type": "text/html"},
             text="<script>window.close()</script>",
         )
-        response.del_cookie(
-            _cookie_name(pending_flow.flow_id), path=OAUTH2_CALLBACK_PATH
-        )
-        return response
 
 
 class SolarEdgeOAuth2Implementation(AuthImplementation):
-    """SolarEdge OAuth implementation using JSON token requests."""
+    """SolarEdge OAuth implementation with PKCE and JSON token requests."""
 
     def __init__(
         self,
@@ -236,68 +113,65 @@ class SolarEdgeOAuth2Implementation(AuthImplementation):
 
     @property
     @override
+    def redirect_uri(self) -> str:
+        """Return the provider-specific redirect URI."""
+        return _redirect_uri(self.hass)
+
+    @property
+    @override
     def extra_authorize_data(self) -> dict[str, Any]:
         """Return extra authorization parameters."""
         return {"scope": SCOPE, "access_duration": "24"}
 
     @override
     async def async_generate_authorize_url(self, flow_id: str) -> str:
-        """Generate an authorization URL with PKCE."""
+        """Generate an authorization URL with PKCE and a signed external_id."""
         code_verifier = oauth2.generate_code_verifier(128)
         self._code_verifiers[flow_id] = code_verifier
-        redirect_uri = _redirect_uri(self.hass)
-        pending_flows = self.hass.data.setdefault(DATA_PENDING_OAUTH_FLOWS, {})
-        for pending_flow in pending_flows.values():
-            if pending_flow.flow_id == flow_id:
-                pending_flow.redirect_uri = redirect_uri
-                pending_flow.implementation = self
-                break
-        else:
-            raise RuntimeError("No pending SolarEdge authorization flow")
-        pending_flow.authorize_url = oauth2.build_authorize_url(
+        redirect_uri = self.redirect_uri
+        state = _encode_jwt(
+            self.hass,
+            {
+                "flow_id": flow_id,
+                "redirect_uri": redirect_uri,
+                "exp": int(time.time()) + STATE_LIFETIME,
+            },
+        )
+        return oauth2.build_authorize_url(
             self.authorize_url,
             client_id=self.client_id,
             redirect_uri=redirect_uri,
-            state=secrets.token_urlsafe(),
+            state=state,
             extra={
                 **self.extra_authorize_data,
+                "external_id": state,
                 "code_challenge": oauth2.compute_code_challenge(code_verifier),
                 "code_challenge_method": "S256",
             },
         )
-        return str(
-            URL(
-                redirect_uri.removesuffix(OAUTH2_CALLBACK_PATH) + OAUTH2_AUTHORIZE_PATH
-            ).with_query(flow_id=flow_id)
-        )
-
-    async def async_exchange_code(
-        self, flow_id: str, code: str, redirect_uri: str
-    ) -> dict[str, Any]:
-        """Exchange a validated callback code using the flow's PKCE verifier."""
-        if (code_verifier := self._code_verifiers.get(flow_id)) is None:
-            raise OAuth2TokenRequestConnectionError(domain=self.service_domain)
-        token = await self._token_request(
-            {
-                "grant_type": "authorization_code",
-                "code": code,
-                "redirect_uri": redirect_uri,
-                "code_verifier": code_verifier,
-            }
-        )
-        self._code_verifiers.pop(flow_id, None)
-        return token
 
     @override
     async def async_resolve_external_data(
         self, external_data: dict[str, Any]
     ) -> dict[str, Any]:
-        """Return the token already validated by the provider callback."""
-        return external_data["token"]
+        """Exchange the code with the verifier of the flow that started it."""
+        state = external_data["state"]
+        return await self._token_request(
+            {
+                "grant_type": "authorization_code",
+                "code": external_data["code"],
+                "redirect_uri": state["redirect_uri"],
+                "code_verifier": self._code_verifiers.pop(state["flow_id"]),
+            }
+        )
 
     @override
     async def _token_request(self, data: dict[str, Any]) -> dict[str, Any]:
         """Make a token request through the library."""
+        budget = await async_get_budget(self.hass, self.domain)
+        if budget.blocked_for() is not None:
+            raise OAuth2TokenRequestConnectionError(domain=self.service_domain)
+        budget.record_request()
         try:
             return await async_request_token(
                 async_get_clientsession(self.hass),
@@ -308,6 +182,8 @@ class SolarEdgeOAuth2Implementation(AuthImplementation):
                 },
             )
         except SolarEdgeV2Error as err:
+            if isinstance(err, RateLimitError):
+                budget.record_rate_limit(err, dt_util.now())
             if (
                 err.request_info is None
                 or err.http_status is None
@@ -332,7 +208,6 @@ async def async_get_auth_implementation(
 ) -> config_entry_oauth2_flow.AbstractOAuth2Implementation:
     """Return the SolarEdge OAuth implementation."""
     if not hass.data.get(DATA_CALLBACK_REGISTERED):
-        hass.http.register_view(SolarEdgeOAuth2AuthorizeView())
         hass.http.register_view(SolarEdgeOAuth2CallbackView())
         hass.data[DATA_CALLBACK_REGISTERED] = True
     return SolarEdgeOAuth2Implementation(
